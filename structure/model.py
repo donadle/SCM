@@ -1,91 +1,68 @@
-import torch
+import torch,os
 import torch.nn as nn
 import torchvision.models as models
 import torch.nn.functional as F
 from torch.cuda.amp import autocast
 
-class EfficientNetV2Finetuned(nn.Module):
-    def __init__(self, num_classes=200, pretrained=True, dropout=0.3):
-        super().__init__()
-        
-        # 加载预训练的EfficientNetV2-L模型
-        self.backbone = models.efficientnet_v2_l(pretrained=pretrained)
-        
-        # 移除原始分类器
-        self.features = self.backbone.features
-        
-        # 通道注意力模块
-        self.se_block = nn.Sequential(
-            nn.AdaptiveAvgPool2d(1),
-            nn.Conv2d(512, 32, 1),
-            nn.SiLU(inplace=True),
-            nn.Conv2d(32, 512, 1),
-            nn.Sigmoid()
-        )
-        
-        # 特征融合模块
-        self.feature_fusion = nn.Sequential(
-            nn.Conv2d(512, 256, kernel_size=1, bias=False),
-            nn.BatchNorm2d(256),
-            nn.SiLU(inplace=True),
-            nn.Dropout2d(dropout/2)
-        )
-        
-        # 多尺度特征池化
-        self.pool = nn.Sequential(
-            nn.AdaptiveAvgPool2d(1),
-            nn.AdaptiveMaxPool2d(1)
-        )
-        
-        # 分类器头部
-        self.classifier = nn.Sequential(
-            nn.Linear(512, 256),
-            nn.BatchNorm1d(256),
-            nn.SiLU(inplace=True),
-            nn.Dropout(dropout),
-            nn.Linear(256, num_classes)
-        )
+from structure.CBAM import * 
 
-        # 辅助分类器
-        self.aux_classifier = nn.Sequential(
-            nn.Linear(512, num_classes)
-        )
-        
-        # 梯度检查点
-        self.use_gradient_checkpointing = False
+class BaseNet(nn.Module):
+    # 使用resnet50
+    def __init__(self, num_classes=21):
+        super().__init__()
+        self.resnet50 = models.resnet50(pretrained=True)
+        self.resnet50.fc = nn.Identity()
+        # 添加 CBAM 注意力模块
+        self.cbam1 = CBAM(in_planes=256)
+        self.cbam2 = CBAM(in_planes=512)
+        self.cbam3 = CBAM(in_planes=1024)
+        self.cbam4 = CBAM(in_planes=2048)
+        self.classifier = nn.Linear(2048, num_classes)
 
     def forward(self, x):
-        # 特征提取
-        if self.use_gradient_checkpointing and self.training:
-            x = torch.utils.checkpoint.checkpoint(self.features, x)
-        else:
-            x = self.features(x)
-        
-        # 注意力加权
-        se_weights = self.se_block(x)
-        x_att = x * se_weights
-        
-        # 辅助分支
-        aux_pool = self.pool(x_att)
-        aux_pool = torch.cat([aux_pool[0], aux_pool[1]], dim=1)
-        aux_pool = aux_pool.view(aux_pool.size(0), -1)
-        aux_out = self.aux_classifier(aux_pool)
-        
-        # 特征融合
-        fused = self.feature_fusion(x_att)
-        
-        # 多尺度池化
-        avg_pool = F.adaptive_avg_pool2d(fused, (1, 1))
-        max_pool = F.adaptive_max_pool2d(fused, (1, 1))
-        pooled = torch.cat([avg_pool, max_pool], dim=1)
-        
-        # 展平
-        pooled = pooled.view(pooled.size(0), -1)
-        
-        # 主分类
-        main_out = self.classifier(pooled)
-        
-        return main_out, aux_out
+        x = self.resnet50.conv1(x)
+        x = self.resnet50.bn1(x)
+        x = self.resnet50.relu(x)
+        x = self.resnet50.maxpool(x)
 
-    def enable_gradient_checkpointing(self):
-        self.use_gradient_checkpointing = True
+        x = self.resnet50.layer1(x)
+        # x = self.cbam1(x)
+        x = self.resnet50.layer2(x)
+        # x = self.cbam2(x)
+        x = self.resnet50.layer3(x)
+        x = self.cbam3(x)
+        x = self.resnet50.layer4(x)
+        x = self.cbam4(x)
+
+        x = self.resnet50.avgpool(x)
+        x = torch.flatten(x, 1)
+        x = self.classifier(x)
+        return x
+    
+class MyNet(nn.Module):
+    def __init__(self, num_classes=21):
+        super().__init__()
+        # 内层结构
+        self.model = BaseNet(num_classes)
+        # 冻结层
+        self._freeze_()
+    
+    def forward(self, x):
+        return self.model(x)
+    
+    def _freeze_(self):
+        for name, param in self.model.named_parameters():
+            if 'classifier' in name or 'cbam4' in name or 'cbam3' in name:
+                param.requires_grad = True
+            else:
+                param.requires_grad = False
+        for param in self.model.resnet50.layer4.parameters():
+            param.requires_grad = True
+        for param in self.model.resnet50.layer3.parameters():
+            param.requires_grad = True
+
+    def continue_training(self, model_path):
+        self.model.load_state_dict(torch.load(model_path))
+        self._freeze_()
+
+

@@ -1,35 +1,39 @@
 import torch, os, cv2
 import torch.nn as nn
 import torchvision as tv
-from torch.utils.data import Subset
+from torch.utils.data import Dataset
 import torchvision.transforms as transforms
 import numpy as np
 from sklearn.model_selection import train_test_split
-import matplotlib.pyplot as plt
 from params import Params
 
-# 自定义数据集类，支持动态应用变换
-class TransformedSubset(Subset):
-        def __init__(self, dataset, indices, transform=None):
-            super().__init__(dataset, indices)
-            self.transform = transform
-            self.targets = [dataset.targets[i] for i in indices]
+class TransformedSubset(Dataset):
+    def __init__(self, dataset, indices, transform=None):
+        self.dataset = dataset
+        self.indices = indices
+        self.transform = transform
         
-        def __getitem__(self, idx):
-            img, label = super().__getitem__(idx)
-            if self.transform:
-                img = self.transform(img)
-            return img, label
+    def __len__(self):
+        return len(self.indices)
+        
+    def __getitem__(self, idx):
+        # 直接通过原始数据集获取样本
+        img, label = self.dataset[self.indices[idx]]
+        if self.transform:
+            img = self.transform(img)
+        return img, label
 
 def get_datasets():
     PARAMS = Params()
     
     # 定义数据变换
     train_transform = transforms.Compose([
-        transforms.Resize((PARAMS.img_size, PARAMS.img_size)),
-        transforms.CenterCrop((PARAMS.img_size, PARAMS.img_size)),
+        transforms.RandomResizedCrop(PARAMS.img_size,scale=(0.7,1.0),ratio=(0.8, 1.2)),
         transforms.RandomHorizontalFlip(),
-        transforms.RandomRotation(30),
+        transforms.RandomRotation(15),
+        transforms.ColorJitter(brightness=0.2, contrast=0.2, saturation=0.2, hue=0.1),
+        transforms.RandomGrayscale(p=0.1),
+        transforms.RandomApply([transforms.GaussianBlur(kernel_size=3)],p=0.2),
         transforms.ToTensor(),
         transforms.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225])
     ])
@@ -57,5 +61,6 @@ def get_datasets():
     # 创建训练集和测试集
     train_dataset = TransformedSubset(org_dataset, train_indices, transform=train_transform)
     test_dataset = TransformedSubset(org_dataset, test_indices, transform=test_transform)
+    org_dataset = TransformedSubset(org_dataset, indices, transform=test_transform)
     
-    return train_dataset, test_dataset
+    return train_dataset, test_dataset,org_dataset
